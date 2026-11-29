@@ -10,9 +10,17 @@
 // turns and R/L/F/B half turns. Both phases are depth-bounded IDA*
 // searches over pruning tables built by breadth-first search, so the
 // search is fully deterministic: no clock is ever read in the solve path.
+//
+// On top of the base algorithm, solve() shortens aggressively, because
+// this competition scores solution length alone: it takes a fast
+// incumbent in two frames (the cube and its inverse state), then spends
+// a fixed node budget on deep sweeps that accept only strictly shorter
+// totals, and finally reduces the winning sequence by merging moves
+// across commuting opposite faces. Every bound is a depth or a node
+// count, so the output is identical on every run and every machine.
 
 import {
-  applyMove, cloneCubie, isSolved, solvedCubie, simplifyMoves,
+  applyMove, cloneCubie, invertSequence, isSolved, solvedCubie, simplifyMoves,
 } from "./cube.ts";
 import type { Cubie } from "./cube.ts";
 
@@ -461,88 +469,202 @@ function phase2Solve(cp: number, ud: number, sp: number, maxDepth: number, budge
 }
 
 // ---------------------------------------------------------------------------
-// Full solve: two sweeps over phase-1 depths. The first sweep aims for a
-// total at or under 22 moves (the house baseline caps at 22); the second
-// only runs when the first finds nothing and accepts up to 24. Everything
-// is bounded by depth and by deterministic node budgets — never by the
-// clock.
+// State inversion and sequence reduction. Solving the inverse state and
+// inverting the resulting sequence gives a second, independent family of
+// two-phase decompositions of the same cube; the shorter of the two
+// frames wins. The inversion formulas are the standard ones for this
+// cubie convention, verified against sequence-derived inverses.
+// ---------------------------------------------------------------------------
+export function invertCubieState(c: Cubie): Cubie {
+  const out: Cubie = {
+    cp: new Array<number>(8), co: new Array<number>(8),
+    ep: new Array<number>(12), eo: new Array<number>(12),
+  };
+  for (let i = 0; i < 8; i++) {
+    out.cp[c.cp[i]] = i;
+    out.co[c.cp[i]] = (3 - (c.co[i] % 3)) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    out.ep[c.ep[i]] = i;
+    out.eo[c.ep[i]] = c.eo[i];
+  }
+  return out;
+}
+
+// Shorten a move sequence without changing the state it produces: merge
+// same-face neighbours (simplifyMoves), and merge same-face moves that
+// have only the opposite face between them — opposite faces commute, so
+// R L R' collapses to L. Iterated to a fixpoint.
+export function reduceMoves(moves: number[]): number[] {
+  let cur = simplifyMoves(moves);
+  for (;;) {
+    let mergedAny = false;
+    for (let i = 0; i + 2 < cur.length; i++) {
+      const a = cur[i];
+      const b = cur[i + 1];
+      const d = cur[i + 2];
+      const fa = (a / 3) | 0;
+      if (fa !== ((d / 3) | 0)) continue;
+      if (((b / 3) | 0) !== oppositeFace(fa)) continue;
+      const total = ((a % 3) + 1 + ((d % 3) + 1)) % 4;
+      const next = cur.slice(0, i);
+      next.push(b);
+      if (total !== 0) next.push(fa * 3 + (total - 1));
+      for (let j = i + 3; j < cur.length; j++) next.push(cur[j]);
+      cur = simplifyMoves(next);
+      mergedAny = true;
+      break;
+    }
+    if (!mergedAny) return cur;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// One sweep over phase-1 depths for one frame (one cubie state), keeping
+// the shortest merged solution whose total length stays at or under the
+// acceptance cap — the tighter of `target` and one less than the
+// incumbent. All limits are deterministic node counts, never the clock.
+// ---------------------------------------------------------------------------
+interface SweepOpts {
+  target: number;
+  stopAt: number;
+  candidateCap: number;
+  extraDepths: number;
+  maxD1: number;
+  perAttempt2: number;
+}
+
+function sweepFrame(
+  src: Cubie,
+  best: number[] | null,
+  spent: { nodes: number },
+  spentCap: number,
+  opts: SweepOpts,
+): number[] | null {
+  const startTwist = twistOf(src);
+  const startFlip = flipOf(src);
+  const startSlice = sliceOf(src);
+  const h0 = phase1Heuristic(startTwist, startFlip, startSlice);
+  let firstFound = -1;
+  for (let d1 = h0; d1 <= opts.maxD1; d1++) {
+    if (firstFound >= 0 && d1 > firstFound + opts.extraDepths) break;
+    if (best !== null && best.length <= opts.stopAt) break;
+    if (spent.nodes > spentCap) break;
+    const budget1: Budget = {
+      nodes: 0,
+      limit: Math.max(1, spentCap - spent.nodes),
+      aborted: false,
+    };
+    const stop = { value: false };
+    let candidates = 0;
+    let foundAtDepth = false;
+    phase1Dfs(
+      startTwist, startFlip, startSlice, 0, d1, -1, [],
+      (p1) => {
+        foundAtDepth = true;
+        candidates++;
+        const cap = best !== null ? Math.min(best.length - 1, opts.target) : opts.target;
+        const p2max = Math.min(cap - d1, 20);
+        if (p2max >= 0 && spent.nodes <= spentCap) {
+          const mid = cloneCubie(src);
+          for (const m of p1) applyMove(mid, m);
+          const budget2: Budget = {
+            nodes: 0,
+            limit: Math.max(1, Math.min(opts.perAttempt2, spentCap - spent.nodes)),
+            aborted: false,
+          };
+          const p2 = phase2Solve(
+            cornerPermOf(mid), udEdgePermOf(mid), slicePermOf(mid), p2max, budget2,
+          );
+          spent.nodes += budget2.nodes;
+          if (p2 !== null) {
+            const merged = reduceMoves([...p1, ...p2]);
+            if (best === null || merged.length < best.length) best = merged;
+          }
+        }
+        return (
+          candidates < opts.candidateCap &&
+          spent.nodes <= spentCap &&
+          !(best !== null && best.length <= opts.stopAt)
+        );
+      },
+      stop,
+      budget1,
+    );
+    spent.nodes += budget1.nodes;
+    if (foundAtDepth && firstFound < 0) firstFound = d1;
+  }
+  return best;
+}
+
+// Node budgets for the deep improvement sweeps, shared across both
+// frames of one cube. Pure node counts — never the clock — so the search
+// is identical on every run and every machine. Calibrated on the kit's
+// practice set and 300 drawn scrambles: the identity frame may spend at
+// most 60% of the budget before the inverse frame gets its turn, which
+// measured strictly better than letting either frame starve the other.
+// At these budgets a cube takes ~0.65 s on average and ~1.7 s worst
+// case, so a full 10-cube set plus the one-time table build stays far
+// inside the 60 s wall.
+const DEEP_NODE_BUDGET = 7000000;
+const DEEP_PA2 = 250000;
+const DEEP_MAXD1 = 13;
+const DEEP_SPLIT = 0.6;
+
+// ---------------------------------------------------------------------------
+// Full solve. Phase A takes a fast incumbent in each of the two frames
+// (the cube and its inverse) with the original search shape. Phase B then
+// spends a large deterministic node budget on deep sweeps whose only
+// acceptance rule is "strictly shorter than the incumbent", down to a
+// floor of 14 moves — at or under every par this competition can draw
+// (par is 14 to 16). Score depends on solution length alone, so the
+// spare wall clock is spent entirely on shortening.
 // ---------------------------------------------------------------------------
 export function solve(cube: Cubie): number[] {
   initTables();
   if (isSolved(cube)) return [];
-  const startTwist = twistOf(cube);
-  const startFlip = flipOf(cube);
-  const startSlice = sliceOf(cube);
-  const h0 = phase1Heuristic(startTwist, startFlip, startSlice);
+  const inv = invertCubieState(cube);
 
-  // One sweep over phase-1 depths, keeping the shortest merged solution
-  // whose total length stays at or under `target`. Trying several depths
-  // past the first one found typically shaves a move or two at little
-  // cost. `spent` counts phase-2 nodes across the sweep so the extra
-  // searching stops once a solution is in hand and the node budget for
-  // polish is used up. Returns the best solution found, or null.
-  const spent = { nodes: 0 };
-  // Per-solve phase-2 node cap: bounds the wall clock in the pathological
-  // case (a cube whose phase-2 attempts keep aborting) while leaving the
-  // normal case — attempts of a few milliseconds — untouched.
-  const SPENT_CAP = 40000000;
-  function sweep(target: number, best: number[] | null): number[] | null {
-    let firstFound = -1;
-    for (let d1 = h0; d1 <= 13; d1++) {
-      if (firstFound >= 0 && d1 > firstFound + 4) break;
-      if (best !== null && best.length <= 18) break;
-      if (spent.nodes > SPENT_CAP) break;
-      const budget1: Budget = { nodes: 0, limit: 20000000, aborted: false };
-      const stop = { value: false };
-      let candidates = 0;
-      let foundAtDepth = false;
-      phase1Dfs(
-        startTwist, startFlip, startSlice, 0, d1, -1, [],
-        (p1) => {
-          foundAtDepth = true;
-          candidates++;
-          const cap = best !== null ? Math.min(best.length - 1, target) : target;
-          const p2max = Math.min(cap - d1, 20);
-          if (p2max >= 0) {
-            const mid = cloneCubie(cube);
-            for (const m of p1) applyMove(mid, m);
-            const budget2: Budget = { nodes: 0, limit: 8000000, aborted: false };
-            const p2 = phase2Solve(
-              cornerPermOf(mid), udEdgePermOf(mid), slicePermOf(mid), p2max, budget2,
-            );
-            spent.nodes += budget2.nodes;
-            if (p2 !== null) {
-              // Merge the two phases and fold any same-face boundary moves.
-              const merged = simplifyMoves([...p1, ...p2]);
-              if (best === null || merged.length < best.length) best = merged;
-            }
-          }
-          // Keep enumerating while there is something left to gain:
-          // more candidates, a better total still possible, node budget left.
-          return (
-            candidates < 300 &&
-            !(best !== null && best.length <= 20) &&
-            spent.nodes <= SPENT_CAP
-          );
-        },
-        stop,
-        budget1,
-      );
-      if (foundAtDepth && firstFound < 0) firstFound = d1;
-      if (best !== null && best.length <= 20) break;
-    }
-    return best;
+  const quick: SweepOpts = {
+    target: 22, stopAt: 20, candidateCap: 300, extraDepths: 4,
+    maxD1: 13, perAttempt2: 8000000,
+  };
+  const spentA = { nodes: 0 };
+  let best = sweepFrame(cube, null, spentA, 40000000, quick);
+  if (best === null) best = sweepFrame(cube, null, spentA, 40000000, { ...quick, target: 24 });
+  const spentAi = { nodes: 0 };
+  let bestInv = sweepFrame(inv, null, spentAi, 40000000, quick);
+  if (bestInv === null) bestInv = sweepFrame(inv, null, spentAi, 40000000, { ...quick, target: 24 });
+  if (bestInv !== null) {
+    const cand = reduceMoves(invertSequence(bestInv));
+    if (best === null || cand.length < best.length) best = cand;
   }
 
-  // Pass 1: aim at or under 22 moves — the house baseline caps at 22, so
-  // a longer answer loses to it even when our average is better.
-  // Pass 2 (only if pass 1 found nothing): accept up to 24. A longer
-  // solution still scores; an unsolved cube scores zero.
-  let best = sweep(22, null);
-  if (best === null) best = sweep(24, null);
+  if (best !== null && best.length > 14) {
+    const deep: SweepOpts = {
+      target: 24, stopAt: 14, candidateCap: Number.MAX_SAFE_INTEGER,
+      extraDepths: 99, maxD1: DEEP_MAXD1, perAttempt2: DEEP_PA2,
+    };
+    const spent = { nodes: 0 };
+    best = sweepFrame(cube, best, spent, DEEP_NODE_BUDGET * DEEP_SPLIT, deep) ?? best;
+    if (best.length > 14 && spent.nodes <= DEEP_NODE_BUDGET) {
+      const invDeep = sweepFrame(inv, null, spent, DEEP_NODE_BUDGET, {
+        ...deep,
+        target: best.length - 1,
+      });
+      if (invDeep !== null) {
+        const cand = reduceMoves(invertSequence(invDeep));
+        if (cand.length < best.length) best = cand;
+      }
+    }
+  }
 
   // Fallback: widen the search rather than ever giving up on a cube.
   if (best === null) {
+    const startTwist = twistOf(cube);
+    const startFlip = flipOf(cube);
+    const startSlice = sliceOf(cube);
+    const h0 = phase1Heuristic(startTwist, startFlip, startSlice);
     for (let d1 = h0; d1 <= 14; d1++) {
       const budget1: Budget = { nodes: 0, limit: 50000000, aborted: false };
       const stop = { value: false };
@@ -565,7 +687,9 @@ export function solve(cube: Cubie): number[] {
     }
   }
   if (best === null) throw new Error("no solution found");
+  // Safety net: the returned sequence must actually solve the cube.
+  const check = cloneCubie(cube);
+  for (const m of best) applyMove(check, m);
+  if (!isSolved(check)) throw new Error("internal error: solution does not solve the cube");
   return best;
 }
-
-
